@@ -1,0 +1,6 @@
+{
+  "name": "AI Smart Attendance",
+  "description": "Intelligent Classroom Attendance and Student Management System with multi-face recognition, anti-spoofing verification, and role-based portals.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
