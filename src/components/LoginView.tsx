@@ -4,14 +4,18 @@ import {
   KeyRound,
   Lock,
   Mail,
+  Moon,
   ShieldCheck,
+  Sun,
   UserCheck,
   UserPlus,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 
 export function LoginView() {
   const { login, setupInitialAdmin, loginWithGoogle, loading, aiService } = useAuth();
+  const { theme, toggleTheme } = useTheme();
   const [needsInitialAdmin, setNeedsInitialAdmin] = useState<boolean>(false);
   const [checkingBootstrap, setCheckingBootstrap] = useState<boolean>(true);
   const [setupMode, setSetupMode] = useState<boolean>(false);
@@ -84,6 +88,15 @@ export function LoginView() {
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8">
+      <button
+        type="button"
+        onClick={toggleTheme}
+        aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+        title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+        className="fixed top-4 right-4 z-10 inline-flex items-center justify-center w-10 h-10 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+      >
+        {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+      </button>
       <div className="max-w-5xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
         {/* Left Academic Overview */}
         <div className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-between">

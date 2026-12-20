@@ -318,7 +318,7 @@ export const attendanceSessions = pgTable(
       .notNull(),
     sessionDate: text('session_date').notNull(), // YYYY-MM-DD
     sessionTime: text('session_time').notNull(), // HH:mm
-    sessionType: text('session_type').notNull().default('LECTURE'), // 'LECTURE' | 'LAB' | 'TUTORIAL'
+    sessionType: text('session_type').notNull().default('LECTURE'), // 'LECTURE' | 'LAB' | 'TUTORIAL' | 'SPECIAL_EXTRA'
     photoStoragePath: text('photo_storage_path').notNull(),
     photoChecksum: text('photo_checksum').notNull(),
     photoMimeType: text('photo_mime_type').notNull(),

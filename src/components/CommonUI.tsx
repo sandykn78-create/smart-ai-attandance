@@ -9,12 +9,15 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  Moon,
   ShieldAlert,
   UserCircle2,
+  Sun,
   X,
   XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useTheme } from '../context/ThemeContext';
 
 export function AuthImage({
   src,
@@ -251,6 +254,7 @@ export function AppShell({
   const [passBusy, setPassBusy] = useState(false);
 
   const activeNav = navItems.find((n) => n.id === activeTab);
+  const { theme, toggleTheme } = useTheme();
 
   async function handleChangePassword(e: React.FormEvent) {
     e.preventDefault();
@@ -401,6 +405,15 @@ export function AppShell({
           </div>
 
           <div className="flex items-center gap-3 shrink-0 relative">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+              className="inline-flex items-center justify-center w-10 h-10 rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
             {/* Notification Bell */}
             <div className="relative">
               <button

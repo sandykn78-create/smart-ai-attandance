@@ -21,8 +21,16 @@ class ClassroomVisionPipeline:
     def __init__(self) -> None:
         self.face_analyzer = None
         if FaceAnalysis is not None:
+            # Prefer CUDA when the installed ONNX Runtime exposes it, while
+            # keeping the existing CPU path as a reliable fallback.
+            available = set(__import__("onnxruntime").get_available_providers())
+            providers = [
+                provider
+                for provider in ("CUDAExecutionProvider", "CPUExecutionProvider")
+                if provider in available
+            ]
             self.face_analyzer = FaceAnalysis(
-                name="buffalo_l", providers=["CPUExecutionProvider"]
+                name="buffalo_l", providers=providers or ["CPUExecutionProvider"]
             )
             self.face_analyzer.prepare(ctx_id=0, det_size=(640, 640))
         self.mp_face_mesh = mp.solutions.face_mesh.FaceMesh(
@@ -34,7 +42,9 @@ class ClassroomVisionPipeline:
 
     @staticmethod
     def decode_base64_image(image_base64: str) -> np.ndarray:
-        raw = base64.b64decode(image_base64)
+        raw = base64.b64decode(image_base64, validate=True)
+        if len(raw) > 10 * 1024 * 1024:
+            raise ValueError("Image exceeds the 10 MB processing limit.")
         arr = np.frombuffer(raw, dtype=np.uint8)
         img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
         if img is None:
@@ -172,11 +182,25 @@ class ClassroomVisionPipeline:
             else:
                 two_frame_result = self.verify_two_frame_motion(img, challenge_img)
 
-        valid_candidates = [
-            c
-            for c in enrolled_embeddings
-            if c.get("vector") and len(c["vector"]) > 0
-        ]
+        # Convert and normalize templates once. The prior nested loop rebuilt
+        # every candidate array and recomputed its norm for every detected face.
+        valid_candidates: List[Dict[str, Any]] = []
+        candidate_vectors: List[np.ndarray] = []
+        for candidate in enrolled_embeddings:
+            vector = candidate.get("vector")
+            if not vector:
+                continue
+            candidate_vector = np.asarray(vector, dtype=np.float32).reshape(-1)
+            norm = float(np.linalg.norm(candidate_vector))
+            if norm < 1e-6:
+                continue
+            if candidate_vectors and candidate_vector.size != candidate_vectors[0].size:
+                continue
+            valid_candidates.append(candidate)
+            candidate_vectors.append(candidate_vector / norm)
+        candidate_matrix = (
+            np.stack(candidate_vectors, axis=0) if candidate_vectors else None
+        )
 
         raw_matches: List[Dict[str, Any]] = []
         matched_counts: Dict[int, int] = {}
@@ -191,15 +215,13 @@ class ClassroomVisionPipeline:
             emb = face.normed_embedding
             best_student: Optional[Dict[str, Any]] = None
             best_score = -1.0
-
-            for candidate in valid_candidates:
-                cand_vec = np.asarray(candidate["vector"], dtype=np.float32)
-                if cand_vec.shape[0] != emb.shape[0]:
-                    continue
-                score = self.cosine_similarity(emb, cand_vec)
-                if score > best_score:
-                    best_score = score
-                    best_student = candidate
+            if candidate_matrix is not None:
+                compatible = candidate_matrix.shape[1] == emb.shape[0]
+                if compatible:
+                    scores = candidate_matrix @ emb
+                    best_index = int(np.argmax(scores))
+                    best_score = float(scores[best_index])
+                    best_student = valid_candidates[best_index]
 
             bbox_pct = {
                 "x": round((x1c / w) * 100, 1),

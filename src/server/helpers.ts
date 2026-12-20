@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   auditLogs,
+  academicYears,
   notifications,
   systemSettings,
   teacherSubjectAssignments,
@@ -90,6 +91,12 @@ export async function isTeacherAssignedToClass(
   subjectId: number,
   sectionId: number
 ): Promise<boolean> {
+  const [currentYear] = await db
+    .select({ id: academicYears.id })
+    .from(academicYears)
+    .where(eq(academicYears.isCurrent, true))
+    .limit(1);
+  if (!currentYear) return false;
   const [assignment] = await db
     .select()
     .from(teacherSubjectAssignments)
@@ -97,7 +104,8 @@ export async function isTeacherAssignedToClass(
       and(
         eq(teacherSubjectAssignments.teacherId, teacherId),
         eq(teacherSubjectAssignments.subjectId, subjectId),
-        eq(teacherSubjectAssignments.sectionId, sectionId)
+        eq(teacherSubjectAssignments.sectionId, sectionId),
+        eq(teacherSubjectAssignments.academicYearId, currentYear.id)
       )
     )
     .limit(1);
@@ -108,13 +116,20 @@ export async function isTeacherAssignedToSection(
   teacherId: number,
   sectionId: number
 ): Promise<boolean> {
+  const [currentYear] = await db
+    .select({ id: academicYears.id })
+    .from(academicYears)
+    .where(eq(academicYears.isCurrent, true))
+    .limit(1);
+  if (!currentYear) return false;
   const [assignment] = await db
     .select()
     .from(teacherSubjectAssignments)
     .where(
       and(
         eq(teacherSubjectAssignments.teacherId, teacherId),
-        eq(teacherSubjectAssignments.sectionId, sectionId)
+        eq(teacherSubjectAssignments.sectionId, sectionId),
+        eq(teacherSubjectAssignments.academicYearId, currentYear.id)
       )
     )
     .limit(1);

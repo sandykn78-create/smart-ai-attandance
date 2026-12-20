@@ -12,7 +12,13 @@ async function startServer() {
   ensureStorageDirs();
 
   const app = express();
-  app.set('trust proxy', true);
+  const configuredProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+  app.set(
+    'trust proxy',
+    Number.isInteger(configuredProxyHops) && configuredProxyHops > 0
+      ? configuredProxyHops
+      : false
+  );
   app.use(express.json({ limit: '4mb' }));
   app.use(express.urlencoded({ extended: true }));
 

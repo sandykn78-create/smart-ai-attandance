@@ -1,4 +1,8 @@
 node_modules/
+.venv*/
+python_ai_service/.venv*/
+__pycache__/
+storage/
 build/
 dist/
 coverage/

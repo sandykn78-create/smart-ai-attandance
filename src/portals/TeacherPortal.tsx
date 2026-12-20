@@ -302,6 +302,65 @@ interface AnalyticsData {
   distribution: Array<{ name: string; value: number }>;
 }
 
+function TimeInput12Hour({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  onChange: (nextValue: string) => void;
+}) {
+  const [rawHour = '09', minute = '00'] = value.split(':');
+  const hour24 = Number(rawHour);
+  const hour12 = hour24 % 12 || 12;
+  const period = hour24 >= 12 ? 'PM' : 'AM';
+
+  function update(hour: string, minutes: string, nextPeriod: string) {
+    let hour24Value = Number(hour) % 12;
+    if (nextPeriod === 'PM') hour24Value += 12;
+    onChange(`${String(hour24Value).padStart(2, '0')}:${minutes}`);
+  }
+
+  return (
+    <div className="grid grid-cols-3 gap-1">
+      <select
+        aria-label={`${label} hour`}
+        value={String(hour12)}
+        onChange={(event) => update(event.target.value, minute, period)}
+        className="min-w-0 px-1.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+      >
+        {Array.from({ length: 12 }, (_, index) => String(index + 1)).map((hour) => (
+          <option key={hour} value={hour}>
+            {hour}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label={`${label} minute`}
+        value={minute}
+        onChange={(event) => update(String(hour12), event.target.value, period)}
+        className="min-w-0 px-1.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+      >
+        {Array.from({ length: 60 }, (_, index) => String(index).padStart(2, '0')).map((minutes) => (
+          <option key={minutes} value={minutes}>
+            {minutes}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label={`${label} AM or PM`}
+        value={period}
+        onChange={(event) => update(String(hour12), minute, event.target.value)}
+        className="min-w-0 px-1.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+      >
+        <option value="AM">AM</option>
+        <option value="PM">PM</option>
+      </select>
+    </div>
+  );
+}
+
 const PIE_COLORS = ['#16a34a', '#dc2626', '#2563eb', '#d97706'];
 
 export function TeacherPortal() {
@@ -340,7 +399,8 @@ export function TeacherPortal() {
   const [sessionDate, setSessionDate] = useState(() =>
     new Date().toISOString().slice(0, 10)
   );
-  const [sessionTime, setSessionTime] = useState('09:00');
+  const [sessionStartTime, setSessionStartTime] = useState('09:00');
+  const [sessionEndTime, setSessionEndTime] = useState('10:00');
   const [sessionType, setSessionType] = useState('LECTURE');
   const [livenessMode, setLivenessMode] = useState<'STILL_PHOTO' | 'ACTIVE_CHALLENGE'>(
     'STILL_PHOTO'
@@ -363,6 +423,13 @@ export function TeacherPortal() {
   >({});
   const [publishing, setPublishing] = useState(false);
   const [confirmPublishOpen, setConfirmPublishOpen] = useState(false);
+  const [rollCallActive, setRollCallActive] = useState(false);
+  const [rollCallIndex, setRollCallIndex] = useState(0);
+  const [rollCallSessionId, setRollCallSessionId] = useState<number | null>(null);
+  const [rollCallBusy, setRollCallBusy] = useState(false);
+  const [rollCallResults, setRollCallResults] = useState<
+    Record<number, { status: 'PRESENT' | 'ABSENT'; confidence: number | null; note: string }>
+  >({});
 
   // Adaptive AI Learning & Unknown-Person Memory state
   const [aiMemory, setAiMemory] = useState<AiMemoryData | null>(null);
@@ -611,6 +678,168 @@ export function TeacherPortal() {
     stopCamera();
   }
 
+  const selectedAssignment = assignments.find(
+    (a) => String(a.id) === selectedAssignmentId
+  );
+  const rollCallRoster = useMemo(
+    () =>
+      students
+        .filter((student) => student.sectionId === selectedAssignment?.sectionId)
+        .sort((a, b) => a.usn.localeCompare(b.usn, undefined, { numeric: true })),
+    [students, selectedAssignment?.sectionId]
+  );
+
+  async function startRollCall() {
+    if (!selectedAssignment || rollCallRoster.length === 0) {
+      setError('Select a class with enrolled students before starting roll call.');
+      return;
+    }
+    setRollCallResults({});
+    setRollCallIndex(0);
+    setRollCallSessionId(null);
+    setRollCallActive(true);
+    await startCamera();
+  }
+
+  async function captureRollCallStudent() {
+    const target = rollCallRoster[rollCallIndex];
+    if (!target || !selectedAssignment) return;
+    if (!cameraActive) {
+      setError('Open the camera before capturing this student.');
+      return;
+    }
+    const frame = await snapshotVideoFrame(`rollcall_${target.usn}_${Date.now()}.jpg`);
+    if (!frame) {
+      setError('Could not capture a camera frame. Please try again.');
+      return;
+    }
+    setRollCallBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const photo = await compressImageForUpload(frame, 1280, 0.86);
+      const form = new FormData();
+      form.append('photo', photo);
+      form.append('subjectId', String(selectedAssignment.subjectId));
+      form.append('sectionId', String(selectedAssignment.sectionId));
+      form.append('sessionDate', sessionDate);
+      form.append('sessionStartTime', sessionStartTime);
+      form.append('sessionEndTime', sessionEndTime);
+      form.append('sessionType', sessionType);
+      form.append('livenessCheckMode', 'STILL_PHOTO');
+      form.append('confidenceThreshold', confidenceThreshold);
+      form.append('rollCallStudentId', String(target.id));
+      if (rollCallSessionId !== null) {
+        form.append('rollCallSessionId', String(rollCallSessionId));
+      }
+      const result = await apiFetch<AnalyzeResponse>('/api/teacher/attendance/analyze', {
+        method: 'POST',
+        body: form,
+      });
+      setRollCallSessionId(result.session.id);
+      const matches = result.analysis.proposals.filter(
+        (proposal) =>
+          proposal.matchedStudentId === target.id &&
+          proposal.matchCategory === 'RECOGNIZED' &&
+          !proposal.isDuplicateCandidate &&
+          proposal.proposedStatus === 'PRESENT'
+      );
+      if (result.analysis.detectedFaceCount === 1 && matches.length === 1) {
+        setRollCallResults((current) => ({
+          ...current,
+          [target.id]: {
+            status: 'PRESENT',
+            confidence: matches[0].confidence,
+            note: 'Face matched the selected student.',
+          },
+        }));
+        setFeedback(`${target.usn} verified. Moving to the next student.`);
+        setRollCallIndex((index) => index + 1);
+      } else {
+        setFeedback(
+          `Could not confidently verify ${target.usn}. Retake the photo or mark the student absent.`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Student verification failed.');
+    } finally {
+      setRollCallBusy(false);
+    }
+  }
+
+  function markRollCallAbsent() {
+    const target = rollCallRoster[rollCallIndex];
+    if (!target) return;
+    setRollCallResults((current) => ({
+      ...current,
+      [target.id]: { status: 'ABSENT', confidence: null, note: 'Not verified during roll call.' },
+    }));
+    setFeedback(`${target.usn} marked absent.`);
+    setRollCallIndex((index) => index + 1);
+  }
+
+  async function publishRollCall() {
+    if (rollCallIndex < rollCallRoster.length) {
+      setError('Complete every student in the roster before publishing.');
+      return;
+    }
+    setPublishing(true);
+    setError(null);
+    try {
+      let activeSessionId = rollCallSessionId;
+      if (activeSessionId === null) {
+        const emptyRoomFrame = await snapshotVideoFrame(`rollcall_session_${Date.now()}.jpg`);
+        if (!emptyRoomFrame || !selectedAssignment) {
+          throw new Error('Capture at least one camera frame so the attendance session can be created.');
+        }
+        const form = new FormData();
+        form.append('photo', emptyRoomFrame);
+        form.append('subjectId', String(selectedAssignment.subjectId));
+        form.append('sectionId', String(selectedAssignment.sectionId));
+        form.append('sessionDate', sessionDate);
+        form.append('sessionStartTime', sessionStartTime);
+        form.append('sessionEndTime', sessionEndTime);
+        form.append('sessionType', sessionType);
+        form.append('livenessCheckMode', 'STILL_PHOTO');
+        form.append('confidenceThreshold', confidenceThreshold);
+        if (rollCallRoster[0]) form.append('rollCallStudentId', String(rollCallRoster[0].id));
+        const created = await apiFetch<AnalyzeResponse>('/api/teacher/attendance/analyze', {
+          method: 'POST',
+          body: form,
+        });
+        activeSessionId = created.session.id;
+        setRollCallSessionId(activeSessionId);
+      }
+      await apiFetch(`/api/teacher/attendance/publish/${activeSessionId}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          records: rollCallRoster.map((student) => {
+            const result = rollCallResults[student.id];
+            return {
+              studentId: student.id,
+              status: result?.status ?? 'ABSENT',
+              recognitionConfidence: result?.confidence ?? null,
+              livenessStatus: 'NOT_APPLICABLE_STILL',
+              livenessNote: result?.note ?? 'Not verified during roll call.',
+            };
+          }),
+        }),
+      });
+      setRollCallActive(false);
+      setRollCallSessionId(null);
+      setRollCallResults({});
+      setRollCallIndex(0);
+      stopCamera();
+      setFeedback('Roll-call attendance was published for the full class roster.');
+      await loadAll();
+      setActiveTab('records');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not publish roll-call attendance.');
+    } finally {
+      setPublishing(false);
+    }
+  }
+
   async function recordLivenessClip() {
     if (!cameraActive || !videoRef.current) return;
     setError(null);
@@ -733,7 +962,8 @@ export function TeacherPortal() {
       fd.append('subjectId', String(assignment.subjectId));
       fd.append('sectionId', String(assignment.sectionId));
       fd.append('sessionDate', sessionDate);
-      fd.append('sessionTime', sessionTime);
+      fd.append('sessionStartTime', sessionStartTime);
+      fd.append('sessionEndTime', sessionEndTime);
       fd.append('sessionType', sessionType);
       fd.append('livenessCheckMode', livenessMode);
       fd.append('livenessPrompt', livenessPrompt);
@@ -1407,10 +1637,6 @@ export function TeacherPortal() {
     );
   }, [students, studentSearch]);
 
-  const selectedAssignment = assignments.find(
-    (a) => String(a.id) === selectedAssignmentId
-  );
-
   return (
     <AppShell
       portalTitle="Teacher Portal"
@@ -1615,13 +1841,14 @@ export function TeacherPortal() {
               </div>
 
               <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-6">
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
                   <div className="lg:col-span-2">
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
                       Assigned Subject, Department, Semester & Section
                     </label>
                     <select
                       value={selectedAssignmentId}
+                      disabled={rollCallActive}
                       onChange={(e) => setSelectedAssignmentId(e.target.value)}
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                     >
@@ -1646,37 +1873,141 @@ export function TeacherPortal() {
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Time
-                      </label>
-                      <input
-                        type="time"
-                        value={sessionTime}
-                        onChange={(e) => setSessionTime(e.target.value)}
-                        className="w-full px-2.5 py-2 text-sm border border-slate-300 rounded-lg"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">
-                        Type
-                      </label>
-                      <select
-                        value={sessionType}
-                        onChange={(e) => setSessionType(e.target.value)}
-                        className="w-full px-2.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
-                      >
-                        <option value="LECTURE">Lecture</option>
-                        <option value="LAB">Lab</option>
-                        <option value="TUTORIAL">Tutorial</option>
-                      </select>
-                    </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Start Time
+                    </label>
+                    <TimeInput12Hour
+                      label="Start time"
+                      value={sessionStartTime}
+                      onChange={setSessionStartTime}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      End Time
+                    </label>
+                    <TimeInput12Hour
+                      label="End time"
+                      value={sessionEndTime}
+                      onChange={setSessionEndTime}
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Class Type
+                    </label>
+                    <select
+                      value={sessionType}
+                      onChange={(e) => setSessionType(e.target.value)}
+                      className="w-full px-2.5 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="LECTURE">Lecture</option>
+                      <option value="LAB">Lab</option>
+                      <option value="TUTORIAL">Tutorial</option>
+                      <option value="SPECIAL_EXTRA">Special / Extra Class</option>
+                    </select>
                   </div>
                 </div>
 
+                <div className="rounded-xl border border-blue-200 bg-blue-50/60 p-4 space-y-3">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">Sequential Roll Call</div>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Students appear in USN order. Capture each student individually; a clear face match marks them present, and you can retry or mark absent before moving on.
+                    </p>
+                  </div>
+                  {!rollCallActive ? (
+                    <button
+                      type="button"
+                      onClick={startRollCall}
+                      disabled={!selectedAssignment || rollCallRoster.length === 0}
+                      className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                    >
+                      <Users className="h-4 w-4" /> Start Roll Call ({rollCallRoster.length} students)
+                    </button>
+                  ) : rollCallIndex < rollCallRoster.length ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-white p-4">
+                      <div>
+                        <div className="text-xs text-slate-500">
+                          Student {rollCallIndex + 1} of {rollCallRoster.length}
+                        </div>
+                        <div className="font-display text-lg font-bold text-slate-900">
+                          {rollCallRoster[rollCallIndex].usn} · {rollCallRoster[rollCallIndex].fullName}
+                        </div>
+                        {rollCallRoster[rollCallIndex].faceRegistration?.status !== 'ENROLLED' && (
+                          <div className="mt-1 text-xs text-amber-700">
+                            No enrolled face template found; recognition may need teacher review.
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {!cameraActive && (
+                          <button
+                            type="button"
+                            onClick={startCamera}
+                            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                          >
+                            <Camera className="mr-2 inline h-4 w-4" /> Open Camera
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={!cameraActive || rollCallBusy}
+                          onClick={captureRollCallStudent}
+                          className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          <Camera className="h-4 w-4" />
+                          {rollCallBusy ? 'Verifying…' : 'Capture & Verify'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={rollCallBusy}
+                          onClick={markRollCallAbsent}
+                          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2 text-sm font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-50"
+                        >
+                          Mark Absent & Next
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 p-4">
+                      <div className="text-sm font-semibold text-emerald-900">
+                        Roll call complete · {Object.values(rollCallResults).filter((r) => r.status === 'PRESENT').length} present ·{' '}
+                        {Object.values(rollCallResults).filter((r) => r.status === 'ABSENT').length} absent
+                      </div>
+                      <button
+                        type="button"
+                        disabled={publishing || rollCallSessionId === null}
+                        onClick={publishRollCall}
+                        className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {publishing ? 'Publishing…' : 'Publish Full Roster'}
+                      </button>
+                    </div>
+                  )}
+                  {rollCallActive && (
+                    <button
+                      type="button"
+                      disabled={rollCallBusy || publishing}
+                      onClick={() => {
+                        setRollCallActive(false);
+                        setRollCallSessionId(null);
+                        setRollCallResults({});
+                        setRollCallIndex(0);
+                        stopCamera();
+                      }}
+                      className="text-xs font-medium text-slate-600 underline disabled:opacity-50"
+                    >
+                      Cancel roll call
+                    </button>
+                  )}
+                </div>
+
                 {/* Liveness & Threshold Controls */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
+                {!rollCallActive && <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-slate-100">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
                       Verification Mode
@@ -1712,7 +2043,7 @@ export function TeacherPortal() {
                       className="w-full mt-2"
                     />
                   </div>
-                </div>
+                </div>}
 
                 {/* Liveness / Anti-Spoofing Honest Boundary Box */}
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700 space-y-1">
@@ -1735,7 +2066,7 @@ export function TeacherPortal() {
                 </div>
 
                 {/* Camera & Upload Controls */}
-                <div className="flex flex-wrap items-center gap-3">
+                {!rollCallActive && <div className="flex flex-wrap items-center gap-3">
                   {!cameraActive ? (
                     <button
                       type="button"
@@ -1805,7 +2136,7 @@ export function TeacherPortal() {
                   >
                     Use Sample Classroom Photo
                   </button>
-                </div>
+                </div>}
 
                 {cameraActive && (
                   <div className="rounded-xl border border-slate-200 bg-slate-900 overflow-hidden max-w-2xl">

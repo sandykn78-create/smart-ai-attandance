@@ -76,13 +76,25 @@ teacherRouter.get('/teacher/assignments', async (req: AuthRequest, res) => {
       return res.status(404).json({ error: 'Teacher profile not found.' });
     }
 
+    const [currentYear] = await db
+      .select({ id: academicYears.id })
+      .from(academicYears)
+      .where(eq(academicYears.isCurrent, true))
+      .limit(1);
+    if (!currentYear) return res.json({ teacher, assignments: [] });
+
     const [assignments, subjRows, secRows, deptRows, semRows] = await Promise.all([
       req.authUser!.role === 'ADMIN'
-        ? db.select().from(teacherSubjectAssignments)
+        ? db.select().from(teacherSubjectAssignments).where(eq(teacherSubjectAssignments.academicYearId, currentYear.id))
         : db
             .select()
             .from(teacherSubjectAssignments)
-            .where(eq(teacherSubjectAssignments.teacherId, teacher.id)),
+            .where(
+              and(
+                eq(teacherSubjectAssignments.teacherId, teacher.id),
+                eq(teacherSubjectAssignments.academicYearId, currentYear.id)
+              )
+            ),
       db.select().from(subjects),
       db.select().from(sections),
       db.select().from(departments),
@@ -290,21 +302,41 @@ teacherRouter.post(
         subjectId,
         sectionId,
         sessionDate,
-        sessionTime,
+        sessionStartTime,
+        sessionEndTime,
         sessionType,
         livenessCheckMode,
         livenessPrompt,
         confidenceThreshold,
         manualFallback,
+        rollCallSessionId,
+        rollCallStudentId,
       } = req.body as Record<string, string | undefined>;
 
       const subjId = Number(subjectId);
       const secId = Number(sectionId);
-      if (!Number.isInteger(subjId) || !Number.isInteger(secId) || !sessionDate || !sessionTime) {
+      const timePattern = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+      if (
+        !Number.isInteger(subjId) ||
+        !Number.isInteger(secId) ||
+        !sessionDate ||
+        !sessionStartTime ||
+        !sessionEndTime ||
+        !timePattern.test(sessionStartTime) ||
+        !timePattern.test(sessionEndTime)
+      ) {
         return res.status(400).json({
-          error: 'Subject, section, date, and session time are required.',
+          error: 'Subject, section, date, start time, and end time are required.',
         });
       }
+      const toMinutes = (value: string) => {
+        const [hours, minutes] = value.split(':').map(Number);
+        return hours * 60 + minutes;
+      };
+      if (toMinutes(sessionEndTime) <= toMinutes(sessionStartTime)) {
+        return res.status(400).json({ error: 'Class end time must be later than its start time.' });
+      }
+      const sessionTime = `${sessionStartTime}–${sessionEndTime}`;
 
       if (req.authUser!.role !== 'ADMIN') {
         const allowed = await isTeacherAssignedToClass(teacher.id, subjId, secId);
@@ -354,48 +386,108 @@ teacherRouter.post(
         return res.status(404).json({ error: 'Section not found.' });
       }
 
+      const existingRollCallSessionId = rollCallSessionId
+        ? Number(rollCallSessionId)
+        : null;
+      const rollCallTargetStudentId = rollCallStudentId ? Number(rollCallStudentId) : null;
+      if (
+        existingRollCallSessionId !== null &&
+        (!Number.isInteger(rollCallTargetStudentId) || rollCallTargetStudentId === null)
+      ) {
+        return res.status(400).json({ error: 'Roll-call student ID is required.' });
+      }
+      if (existingRollCallSessionId !== null) {
+        if (!Number.isInteger(existingRollCallSessionId)) {
+          return res.status(400).json({ error: 'Invalid roll-call session ID.' });
+        }
+        const [existingRollCallSession] = await db
+          .select()
+          .from(attendanceSessions)
+          .where(eq(attendanceSessions.id, existingRollCallSessionId))
+          .limit(1);
+        if (
+          !existingRollCallSession ||
+          existingRollCallSession.isDeleted ||
+          existingRollCallSession.processingStatus === 'PUBLISHED' ||
+          existingRollCallSession.sectionId !== secId ||
+          existingRollCallSession.subjectId !== subjId ||
+          (req.authUser!.role !== 'ADMIN' && existingRollCallSession.teacherId !== teacher.id)
+        ) {
+          return res.status(403).json({ error: 'Roll-call session is unavailable for this class.' });
+        }
+      }
+
       const primaryChecksum = computeSha256(primaryFile.buffer);
 
       const defaultThreshold = await getConfidenceThreshold();
+      const requestedThreshold = Number(confidenceThreshold);
       const appliedThreshold =
-        confidenceThreshold && Number(confidenceThreshold) >= 0.4
-          ? Number(confidenceThreshold)
+        confidenceThreshold &&
+        Number.isFinite(requestedThreshold) &&
+        requestedThreshold >= 0.4 &&
+        requestedThreshold <= 1
+          ? requestedThreshold
           : defaultThreshold;
 
       // Load enrolled students in section + active biometric registrations, embeddings, and reference photos
-      const enrolled = await db
+      const [currentAcademicYear] = await db
         .select()
-        .from(students)
-        .where(and(eq(students.sectionId, secId), eq(students.status, 'ACTIVE')));
+        .from(academicYears)
+        .where(eq(academicYears.isCurrent, true))
+        .limit(1);
+      if (!currentAcademicYear) {
+        return res.status(400).json({ error: 'No current academic year is configured.' });
+      }
+      const enrollmentRows = await db
+        .select({ student: students })
+        .from(studentEnrollments)
+        .innerJoin(students, eq(studentEnrollments.studentId, students.id))
+        .where(
+          and(
+            eq(studentEnrollments.subjectId, subjId),
+            eq(studentEnrollments.sectionId, secId),
+            eq(studentEnrollments.academicYearId, currentAcademicYear.id),
+            eq(students.status, 'ACTIVE')
+          )
+        );
+      const enrolled = enrollmentRows.map((row) => row.student);
+      if (
+        rollCallTargetStudentId !== null &&
+        !enrolled.some((student) => student.id === rollCallTargetStudentId)
+      ) {
+        return res.status(400).json({ error: 'Roll-call student is not active in this class.' });
+      }
       const enrolledIds = enrolled.map((s) => s.id);
+      const recognitionCandidateIds =
+        rollCallTargetStudentId !== null ? [rollCallTargetStudentId] : enrolledIds;
 
       const [regRows, embRows, photoRows, activeKnownRows, recentFeedbackRows] =
         await Promise.all([
-          enrolledIds.length > 0
+          recognitionCandidateIds.length > 0
             ? db
                 .select()
                 .from(faceRegistrations)
-                .where(inArray(faceRegistrations.studentId, enrolledIds))
+                .where(inArray(faceRegistrations.studentId, recognitionCandidateIds))
             : Promise.resolve([]),
-          enrolledIds.length > 0
+          recognitionCandidateIds.length > 0
             ? db
                 .select()
                 .from(faceEmbeddings)
                 .where(
                   and(
-                    inArray(faceEmbeddings.studentId, enrolledIds),
+                    inArray(faceEmbeddings.studentId, recognitionCandidateIds),
                     eq(faceEmbeddings.isActive, true)
                   )
                 )
                 .orderBy(desc(faceEmbeddings.id))
             : Promise.resolve([]),
-          enrolledIds.length > 0
+          recognitionCandidateIds.length > 0
             ? db
                 .select()
                 .from(studentPhotos)
                 .where(
                   and(
-                    inArray(studentPhotos.studentId, enrolledIds),
+                    inArray(studentPhotos.studentId, recognitionCandidateIds),
                     eq(studentPhotos.isActive, true)
                   )
                 )
@@ -482,7 +574,11 @@ teacherRouter.post(
         photosByStudent.set(ph.studentId, list);
       }
 
-      const enrolledCandidates = enrolled.map((st) => {
+      const recognitionStudents =
+        rollCallTargetStudentId !== null
+          ? enrolled.filter((student) => student.id === rollCallTargetStudentId)
+          : enrolled;
+      const enrolledCandidates = recognitionStudents.map((st) => {
         const rawList = photosByStudent.get(st.id) ?? [];
         const adaptiveEntries = rawList.filter((p) => p.source === 'ADAPTIVE_CROP').slice(0, 2);
         const biometricEntries = rawList
@@ -538,7 +634,7 @@ teacherRouter.post(
       });
 
       const knownPersonCandidates: KnownPersonCandidate[] = [];
-      for (const kp of activeKnownRows) {
+      for (const kp of rollCallTargetStudentId === null ? activeKnownRows : []) {
         const confined = resolveConfinedStoragePath(kp.referencePhotoPath);
         if (!confined) continue;
         try {
@@ -666,7 +762,7 @@ teacherRouter.post(
             livenessCheckMode:
               livenessCheckMode === 'ACTIVE_CHALLENGE' ? 'ACTIVE_CHALLENGE' : 'STILL_PHOTO',
             enrolledStudents: enrolledCandidates,
-            knownPersons: knownPersonCandidates,
+            knownPersons: rollCallTargetStudentId !== null ? [] : knownPersonCandidates,
             adaptiveHints,
           });
 
@@ -686,60 +782,71 @@ teacherRouter.post(
           .where(inArray(knownPersons.id, matchedKnownIds));
       }
 
-      const stored = saveBufferToBucket(
-        'classroom_photos',
-        `ses_${subjId}_${secId}`,
-        primaryFile.mimetype,
-        primaryFile.buffer
-      );
-
-      const sessionCode = `SES-${sessionDate.replace(/-/g, '')}-${crypto
-        .randomBytes(3)
-        .toString('hex')
-        .toUpperCase()}`;
-
-      const [session] = await db
-        .insert(attendanceSessions)
-        .values({
-          sessionCode,
-          teacherId: teacher.id,
-          subjectId: subjId,
-          sectionId: secId,
-          departmentId: sectionRow.departmentId,
-          semesterId: sectionRow.semesterId,
-          sessionDate,
-          sessionTime,
-          sessionType: sessionType || 'LECTURE',
-          photoStoragePath: stored.relativePath,
-          photoChecksum: stored.checksum,
-          photoMimeType: primaryFile.mimetype,
-          photoSizeBytes: stored.sizeBytes,
-          processingStatus: 'PROCESSED',
-          recognitionEngineMode: analysis.engineMode,
-          livenessMode:
-            livenessCheckMode === 'ACTIVE_CHALLENGE'
-              ? 'INDIVIDUAL_ACTIVE_CHALLENGE'
-              : 'STILL_GROUP_PHOTO_NO_ACTIVE_LIVENESS',
-          confidenceThreshold: appliedThreshold,
-        })
-        .returning();
-
-      await writeAuditLog({
-        actorUserId: req.authUser!.id,
-        actorRole: req.authUser!.role,
-        action: 'ATTENDANCE_PHOTO_ANALYZED',
-        entityType: 'attendance_sessions',
-        entityId: session.id,
-        newValue: {
-          sessionCode,
-          engineMode: analysis.engineMode,
-          detectedFaces: analysis.detectedFaceCount,
-          knownPersonsMatched: matchedKnownIds.length,
-          adaptiveMemoryStats: analysis.adaptiveMemoryStats,
-          checksum: stored.checksum,
-        },
-        ipAddress: req.ip,
-      });
+      let session: typeof attendanceSessions.$inferSelect;
+      if (existingRollCallSessionId !== null) {
+        const [existingSession] = await db
+          .select()
+          .from(attendanceSessions)
+          .where(eq(attendanceSessions.id, existingRollCallSessionId))
+          .limit(1);
+        if (!existingSession) {
+          return res.status(404).json({ error: 'Roll-call session not found.' });
+        }
+        session = existingSession;
+      } else {
+        const stored = saveBufferToBucket(
+          'classroom_photos',
+          `ses_${subjId}_${secId}`,
+          primaryFile.mimetype,
+          primaryFile.buffer
+        );
+        const sessionCode = `SES-${sessionDate.replace(/-/g, '')}-${crypto
+          .randomBytes(3)
+          .toString('hex')
+          .toUpperCase()}`;
+        const [createdSession] = await db
+          .insert(attendanceSessions)
+          .values({
+            sessionCode,
+            teacherId: teacher.id,
+            subjectId: subjId,
+            sectionId: secId,
+            departmentId: sectionRow.departmentId,
+            semesterId: sectionRow.semesterId,
+            sessionDate,
+            sessionTime,
+            sessionType: sessionType || 'LECTURE',
+            photoStoragePath: stored.relativePath,
+            photoChecksum: stored.checksum,
+            photoMimeType: primaryFile.mimetype,
+            photoSizeBytes: stored.sizeBytes,
+            processingStatus: 'PROCESSED',
+            recognitionEngineMode: analysis.engineMode,
+            livenessMode:
+              livenessCheckMode === 'ACTIVE_CHALLENGE'
+                ? 'INDIVIDUAL_ACTIVE_CHALLENGE'
+                : 'STILL_GROUP_PHOTO_NO_ACTIVE_LIVENESS',
+            confidenceThreshold: appliedThreshold,
+          })
+          .returning();
+        session = createdSession;
+        await writeAuditLog({
+          actorUserId: req.authUser!.id,
+          actorRole: req.authUser!.role,
+          action: 'ATTENDANCE_PHOTO_ANALYZED',
+          entityType: 'attendance_sessions',
+          entityId: session.id,
+          newValue: {
+            sessionCode,
+            engineMode: analysis.engineMode,
+            detectedFaces: analysis.detectedFaceCount,
+            knownPersonsMatched: matchedKnownIds.length,
+            adaptiveMemoryStats: analysis.adaptiveMemoryStats,
+            checksum: stored.checksum,
+          },
+          ipAddress: req.ip,
+        });
+      }
 
       return res.json({
         session: {
@@ -1253,6 +1360,9 @@ teacherRouter.post(
       if (!session || session.isDeleted) {
         return res.status(404).json({ error: 'Attendance session not found.' });
       }
+      if (session.processingStatus === 'PUBLISHED') {
+        return res.status(409).json({ error: 'Attendance session has already been published.' });
+      }
 
       if (req.authUser!.role !== 'ADMIN' && session.teacherId !== teacher.id) {
         return res.status(403).json({ error: 'You do not own this attendance session.' });
@@ -1286,6 +1396,39 @@ teacherRouter.post(
         if (Number.isInteger(rec.studentId)) {
           deduped.set(rec.studentId, rec);
         }
+      }
+
+      const [currentAcademicYear] = await db
+        .select({ id: academicYears.id })
+        .from(academicYears)
+        .where(eq(academicYears.isCurrent, true))
+        .limit(1);
+      if (!currentAcademicYear) {
+        return res.status(400).json({ error: 'No current academic year is configured.' });
+      }
+      const roster = await db
+        .select({ id: students.id })
+        .from(studentEnrollments)
+        .innerJoin(students, eq(studentEnrollments.studentId, students.id))
+        .where(
+          and(
+            eq(studentEnrollments.subjectId, session.subjectId),
+            eq(studentEnrollments.sectionId, session.sectionId),
+            eq(studentEnrollments.academicYearId, currentAcademicYear.id),
+            eq(students.status, 'ACTIVE')
+          )
+        );
+      const rosterIds = new Set(roster.map((student) => student.id));
+      if (
+        deduped.size !== rosterIds.size ||
+        [...deduped.keys()].some((studentId) => !rosterIds.has(studentId)) ||
+        [...deduped.values()].some(
+          (record) => !['PRESENT', 'ABSENT', 'NEEDS_VERIFICATION', 'EXCUSED'].includes(record.status)
+        )
+      ) {
+        return res.status(400).json({
+          error: 'Attendance must contain exactly one valid status for every active student in this class.',
+        });
       }
 
       await db.transaction(async (tx) => {
@@ -1814,8 +1957,8 @@ teacherRouter.get('/teacher/students', async (req: AuthRequest, res) => {
 teacherRouter.post('/teacher/students', async (req: AuthRequest, res) => {
   try {
     const teacher = await resolveTeacherContext(req);
-    if (!teacher || !teacher.canEditStudents) {
-      return res.status(403).json({ error: 'You do not have permission to add students.' });
+    if (!teacher) {
+      return res.status(404).json({ error: 'Teacher not found.' });
     }
 
     const {

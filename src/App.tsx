@@ -1,6 +1,7 @@
 import { Suspense, lazy } from 'react';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { LoginView } from './components/LoginView';
+import { ThemeProvider } from './context/ThemeContext';
 
 const AdminPortal = lazy(() =>
   import('./portals/AdminPortal').then((m) => ({ default: m.AdminPortal }))
@@ -45,8 +46,10 @@ function PortalRouter() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <PortalRouter />
-    </AuthProvider>
+    <ThemeProvider>
+      <AuthProvider>
+        <PortalRouter />
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

@@ -1,4 +1,4 @@
-import crypto from 'crypto';
+﻿import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export interface StudentReferencePhoto {
@@ -155,7 +155,8 @@ function parseModelJson<T>(rawText: string | undefined): T {
 
 async function withTimeoutAndRetry<T>(
   fn: () => Promise<T>,
-  timeoutMs = 35000
+  timeoutMs = 15000,
+  retryTransient = true
 ): Promise<T> {
   const runOnce = async () => {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -164,7 +165,7 @@ async function withTimeoutAndRetry<T>(
         fn(),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(
-            () => reject(new Error('Vision API request timed out after 35s.')),
+            () => reject(new Error(`Vision API request timed out after ${Math.round(timeoutMs / 1000)}s.`)),
             timeoutMs
           );
         }),
@@ -188,7 +189,7 @@ async function withTimeoutAndRetry<T>(
       msg.includes('econnreset') ||
       msg.includes('etimedout') ||
       msg.includes('fetch failed');
-    if (!isTransient && !isRateLimit) throw err;
+    if ((!isTransient && !isRateLimit) || !retryTransient) throw err;
     await new Promise((r) => setTimeout(r, isRateLimit ? 1200 : 600));
     return await runOnce();
   }
@@ -206,35 +207,44 @@ function isQuotaOrRateLimitError(err: unknown): boolean {
 async function generateVisionWithFallback(
   ai: GoogleGenAI,
   buildRequest: (
-    model: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite',
+    model: 'gemini-3.5-flash-lite' | 'gemini-3.1-flash-lite',
     thinkingLevel: ThinkingLevel
   ) => Parameters<GoogleGenAI['models']['generateContent']>[0],
-  timeoutMs = 35000
+  timeoutMs = 15000
 ) {
   try {
     const response = await withTimeoutAndRetry(
       () =>
         ai.models.generateContent(
-          buildRequest('gemini-4-hydrogen', ThinkingLevel.LOW)
+          buildRequest('gemini-3.5-flash-lite', ThinkingLevel.MINIMAL)
         ),
-      timeoutMs
+      timeoutMs,
+      false
     );
-    return { response, modelUsed: 'gemini-4-hydrogen' as const };
+    return { response, modelUsed: 'gemini-3.5-flash-lite' as const };
   } catch (err) {
-    if (!isQuotaOrRateLimitError(err)) {
+    const errorText = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    const isUnavailable =
+      errorText.includes('503') ||
+      errorText.includes('unavailable') ||
+      errorText.includes('timed out') ||
+      errorText.includes('econnreset') ||
+      errorText.includes('etimedout');
+    if (!isQuotaOrRateLimitError(err) && !isUnavailable) {
       throw err;
     }
     console.warn(
-      'gemini-4-hydrogen hit rate/quota limit; falling back to gemini-3.5-flash-lite.'
+      'Gemini 3.5 Flash-Lite is rate limited or unavailable; trying gemini-3.1-flash-lite.'
     );
     const response = await withTimeoutAndRetry(
       () =>
         ai.models.generateContent(
-          buildRequest('gemini-3.5-flash-lite', ThinkingLevel.MINIMAL)
+          buildRequest('gemini-3.1-flash-lite', ThinkingLevel.MINIMAL)
         ),
-      timeoutMs
+      timeoutMs,
+      false
     );
-    return { response, modelUsed: 'gemini-3.5-flash-lite' as const };
+    return { response, modelUsed: 'gemini-3.1-flash-lite' as const };
   }
 }
 
@@ -276,7 +286,7 @@ export async function checkPythonAiHealth(): Promise<{
   const serviceUrl = process.env.PYTHON_AI_SERVICE_URL?.trim() || null;
   const geminiConfigured = Boolean(getConfiguredGeminiApiKey());
 
-  if (serviceUrl) {
+  if (serviceUrl && !geminiConfigured) {
     try {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 2000);
@@ -330,7 +340,9 @@ export async function extractAndValidateBiometricSample(params: {
   const { imageBuffer, mimeType, studentName } = params;
 
   // 1. Try Python InsightFace microservice for 512-d ArcFace embedding extraction
-  const serviceUrl = process.env.PYTHON_AI_SERVICE_URL?.trim();
+  const serviceUrl = getConfiguredGeminiApiKey()
+    ? undefined
+    : process.env.PYTHON_AI_SERVICE_URL?.trim();
   if (serviceUrl) {
     try {
       const controller = new AbortController();
@@ -519,7 +531,9 @@ export async function runClassroomRecognitionPipeline(params: {
   }
 
   // 1. Attempt live Python FastAPI + InsightFace + MediaPipe pipeline if configured and reachable
-  const serviceUrl = process.env.PYTHON_AI_SERVICE_URL?.trim();
+  const serviceUrl = getConfiguredGeminiApiKey()
+    ? undefined
+    : process.env.PYTHON_AI_SERVICE_URL?.trim();
   if (serviceUrl) {
     try {
       const controller = new AbortController();
